@@ -16,7 +16,8 @@ pub mod tauri_impl;
 use log::{debug, error, info, warn};
 use serde::Serialize;
 use specta::Type;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -60,83 +61,129 @@ pub fn init_shortcuts(app: &AppHandle) {
     }
 }
 
-/// Whether the recording lifecycle currently wants the cancel shortcut.
-/// Written synchronously by start/stop, so it always holds the latest request.
-static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// The active recording's generation, or zero when cancel isn't requested.
+/// Written synchronously so reconciliation always sees the latest request.
+static CANCEL_SESSION: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the cancel shortcut is actually registered with the backend.
-/// The lock also serializes reconciliation passes.
-#[cfg(not(target_os = "linux"))]
-static CANCEL_REGISTERED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+/// The lock also serializes reconciliation, binding edits, and backend switches.
+static CANCEL_REGISTERED: Mutex<Option<CancelRegistration>> = Mutex::new(None);
+
+struct CancelRegistration {
+    implementation: KeyboardImplementation,
+    binding: ShortcutBinding,
+}
+
+pub(crate) fn cancel_session() -> Option<u64> {
+    let generation = CANCEL_SESSION.load(Ordering::SeqCst);
+    (generation != 0).then_some(generation)
+}
 
 /// Register the cancel shortcut (called when recording starts)
-pub fn register_cancel_shortcut(app: &AppHandle) {
+pub fn register_cancel_shortcut(app: &AppHandle, generation: u64) {
+    CANCEL_SESSION.store(generation, Ordering::SeqCst);
     // Track recording lifecycle independently of the current implementation so
     // switching implementations mid-recording cannot leave stale fallback state.
     crate::secure_input::register_cancel_fallback(app);
-
-    CANCEL_REQUESTED.store(true, Ordering::SeqCst);
     schedule_cancel_reconcile(app);
 }
 
 /// Unregister the cancel shortcut (called when recording stops)
 pub fn unregister_cancel_shortcut(app: &AppHandle) {
+    CANCEL_SESSION.store(0, Ordering::SeqCst);
     crate::secure_input::unregister_cancel_fallback(app);
-
-    CANCEL_REQUESTED.store(false, Ordering::SeqCst);
     schedule_cancel_reconcile(app);
 }
 
-/// Apply the requested cancel state off the calling thread. Start and stop run
-/// on the shortcut handler thread, which must not block on registration, so the
-/// work is spawned. Spawned tasks may run in any order (a very short recording
-/// can see its unregister task run before its register task), so each pass
-/// applies the latest request instead of the action that scheduled it.
+/// Apply the requested cancel state off the calling thread. Backend calls
+/// wait on the main thread (Tauri) or the shortcut manager (Handy Keys).
+/// Tasks may run out of order after a short recording, so each pass applies
+/// the latest request instead of the action that scheduled it.
 fn schedule_cancel_reconcile(app: &AppHandle) {
     let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        reconcile_cancel_shortcut(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut registered = CANCEL_REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
+        reconcile_cancel_shortcut(&app, &mut registered);
     });
 }
 
-fn reconcile_cancel_shortcut(app: &AppHandle) {
-    // Cancel shortcut is disabled on Linux due to instability with dynamic shortcut registration
-    #[cfg(target_os = "linux")]
-    {
-        let _ = app;
-        return;
+fn reconcile_cancel_shortcut(app: &AppHandle, registered: &mut Option<CancelRegistration>) {
+    let settings = get_settings(app);
+    let desired = settings
+        .bindings
+        .get("cancel")
+        .cloned()
+        .map(|binding| CancelRegistration {
+            implementation: settings.keyboard_implementation,
+            binding,
+        });
+    if let Err(e) = replace_cancel_registration(app, registered, desired) {
+        error!("Failed to reconcile cancel shortcut: {e}");
     }
+}
 
-    #[cfg(not(target_os = "linux"))]
-    {
-        let mut registered = CANCEL_REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
-        let requested = CANCEL_REQUESTED.load(Ordering::SeqCst);
-        if requested == *registered {
-            return;
-        }
-
-        let Some(cancel_binding) = get_settings(app).bindings.get("cancel").cloned() else {
-            return;
-        };
-
-        if requested {
-            match register_shortcut(app, cancel_binding) {
-                Ok(()) => *registered = true,
-                Err(e) => error!("Failed to register cancel shortcut: {}", e),
-            }
-        } else {
-            match unregister_shortcut(app, cancel_binding) {
-                Ok(()) => *registered = false,
-                Err(e) => error!("Failed to unregister cancel shortcut: {}", e),
-            }
+fn replace_cancel_registration(
+    app: &AppHandle,
+    registered: &mut Option<CancelRegistration>,
+    desired: Option<CancelRegistration>,
+) -> Result<(), String> {
+    let desired = desired.filter(|next| {
+        next.implementation != KeyboardImplementation::None && cancel_session().is_some()
+    });
+    if let (Some(old), Some(next)) = (registered.as_ref(), &desired) {
+        if old.implementation == next.implementation
+            && old.binding.current_binding == next.binding.current_binding
+        {
+            return Ok(());
         }
     }
+
+    let previous = clear_cancel_registration(app, registered)?;
+    // A stop can arrive while removal of the old binding is still in flight.
+    let Some(next) = desired.filter(|_| cancel_session().is_some()) else {
+        return Ok(());
+    };
+    let Err(e) = set_cancel_registration(app, registered, next) else {
+        return Ok(());
+    };
+    if let Some(old) = previous.filter(|_| cancel_session().is_some()) {
+        set_cancel_registration(app, registered, old)
+            .map_err(|restore| format!("{e}; failed to restore cancel shortcut: {restore}"))?;
+    }
+    Err(e)
+}
+
+fn set_cancel_registration(
+    app: &AppHandle,
+    registered: &mut Option<CancelRegistration>,
+    next: CancelRegistration,
+) -> Result<(), String> {
+    register_with(app, next.implementation, next.binding.clone())?;
+    *registered = Some(next);
+    Ok(())
+}
+
+fn clear_cancel_registration(
+    app: &AppHandle,
+    registered: &mut Option<CancelRegistration>,
+) -> Result<Option<CancelRegistration>, String> {
+    if let Some(old) = registered {
+        unregister_with(app, old.implementation, old.binding.clone())?;
+    }
+    Ok(registered.take())
 }
 
 /// Register a shortcut using the appropriate implementation
 pub fn register_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<(), String> {
-    let settings = get_settings(app);
-    match settings.keyboard_implementation {
+    register_with(app, get_settings(app).keyboard_implementation, binding)
+}
+
+fn register_with(
+    app: &AppHandle,
+    implementation: KeyboardImplementation,
+    binding: ShortcutBinding,
+) -> Result<(), String> {
+    match implementation {
         KeyboardImplementation::Tauri => tauri_impl::register_shortcut(app, binding),
         KeyboardImplementation::HandyKeys => handy_keys::register_shortcut(app, binding),
         KeyboardImplementation::None => Ok(()),
@@ -145,8 +192,15 @@ pub fn register_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<()
 
 /// Unregister a shortcut using the appropriate implementation
 pub fn unregister_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<(), String> {
-    let settings = get_settings(app);
-    match settings.keyboard_implementation {
+    unregister_with(app, get_settings(app).keyboard_implementation, binding)
+}
+
+fn unregister_with(
+    app: &AppHandle,
+    implementation: KeyboardImplementation,
+    binding: ShortcutBinding,
+) -> Result<(), String> {
+    match implementation {
         KeyboardImplementation::Tauri => tauri_impl::unregister_shortcut(app, binding),
         KeyboardImplementation::HandyKeys => handy_keys::unregister_shortcut(app, binding),
         KeyboardImplementation::None => Ok(()),
@@ -166,17 +220,31 @@ pub struct BindingResponse {
 
 #[tauri::command]
 #[specta::specta]
-pub fn change_binding(
+pub async fn change_binding(
     app: AppHandle,
     id: String,
     binding: String,
+) -> Result<BindingResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut registered = CANCEL_REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
+        update_binding(&app, id, binding, &mut registered)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn update_binding(
+    app: &AppHandle,
+    id: String,
+    binding: String,
+    registered: &mut Option<CancelRegistration>,
 ) -> Result<BindingResponse, String> {
     // Reject empty bindings — every shortcut should have a value
     if binding.trim().is_empty() {
         return Err("Binding cannot be empty".to_string());
     }
 
-    let mut settings = settings::get_settings(&app);
+    let mut settings = get_settings(app);
 
     // Get the binding to modify, or create it from defaults if it doesn't exist
     let binding_to_modify = match settings.bindings.get(&id) {
@@ -205,24 +273,38 @@ pub fn change_binding(
         }
     };
 
-    // If this is the cancel binding, just update the settings and return
-    // It's managed dynamically, so we don't register/unregister here
+    // Only persist a cancel edit after any active registration has been replaced.
     if id == "cancel" {
-        if let Some(mut b) = settings.bindings.get(&id).cloned() {
-            b.current_binding = binding;
-            settings.bindings.insert(id.clone(), b.clone());
-            settings::write_settings(&app, settings);
-            crate::secure_input::reconcile_fallback(&app);
-            return Ok(BindingResponse {
-                success: true,
-                binding: Some(b.clone()),
-                error: None,
-            });
+        let implementation = settings.keyboard_implementation;
+        if implementation == KeyboardImplementation::None {
+            tauri_impl::validate_shortcut(&binding)
+                .or_else(|_| handy_keys::validate_shortcut(&binding))?;
+        } else {
+            validate_shortcut_for_implementation(&binding, implementation)?;
         }
+        let mut updated_binding = binding_to_modify;
+        updated_binding.current_binding = binding;
+        replace_cancel_registration(
+            app,
+            registered,
+            Some(CancelRegistration {
+                implementation,
+                binding: updated_binding.clone(),
+            }),
+        )?;
+        let mut settings = get_settings(app);
+        settings.bindings.insert(id, updated_binding.clone());
+        settings::write_settings(app, settings);
+        crate::secure_input::reconcile_fallback(app);
+        return Ok(BindingResponse {
+            success: true,
+            binding: Some(updated_binding),
+            error: None,
+        });
     }
 
     // Unregister the existing binding
-    if let Err(e) = unregister_shortcut(&app, binding_to_modify.clone()) {
+    if let Err(e) = unregister_shortcut(app, binding_to_modify.clone()) {
         let error_msg = format!("Failed to unregister shortcut: {}", e);
         error!("change_binding error: {}", error_msg);
     }
@@ -231,7 +313,7 @@ pub fn change_binding(
     if let Err(e) = validate_shortcut_for_implementation(&binding, settings.keyboard_implementation)
     {
         warn!("change_binding validation error: {}", e);
-        restore_registration(&app, &binding_to_modify);
+        restore_registration(app, &binding_to_modify);
         return Err(e);
     }
 
@@ -240,10 +322,10 @@ pub fn change_binding(
     updated_binding.current_binding = binding;
 
     // Register the new binding
-    if let Err(e) = register_shortcut(&app, updated_binding.clone()) {
+    if let Err(e) = register_shortcut(app, updated_binding.clone()) {
         let error_msg = format!("Failed to register shortcut: {}", e);
         error!("change_binding error: {}", error_msg);
-        restore_registration(&app, &binding_to_modify);
+        restore_registration(app, &binding_to_modify);
         return Ok(BindingResponse {
             success: false,
             binding: None,
@@ -255,8 +337,8 @@ pub fn change_binding(
     settings.bindings.insert(id, updated_binding.clone());
 
     // Save the settings and synchronize any active Secure Input shadows.
-    settings::write_settings(&app, settings);
-    crate::secure_input::reconcile_fallback(&app);
+    settings::write_settings(app, settings);
+    crate::secure_input::reconcile_fallback(app);
 
     // Return the updated binding
     Ok(BindingResponse {
@@ -279,9 +361,9 @@ fn restore_registration(app: &AppHandle, binding: &ShortcutBinding) {
 
 #[tauri::command]
 #[specta::specta]
-pub fn reset_binding(app: AppHandle, id: String) -> Result<BindingResponse, String> {
+pub async fn reset_binding(app: AppHandle, id: String) -> Result<BindingResponse, String> {
     let binding = settings::get_stored_binding(&settings::get_settings(&app), &id)?;
-    change_binding(app, id, binding.default_binding)
+    change_binding(app, id, binding.default_binding).await
 }
 
 /// Unregister every binding while the user is recording a new shortcut in
@@ -355,13 +437,27 @@ pub struct ImplementationChangeResult {
 /// and register them with the new implementation.
 #[tauri::command]
 #[specta::specta]
-pub fn change_keyboard_implementation_setting(
+pub async fn change_keyboard_implementation_setting(
     app: AppHandle,
     implementation: String,
 ) -> Result<ImplementationChangeResult, String> {
-    let current_settings = settings::get_settings(&app);
-    let current_impl = current_settings.keyboard_implementation;
-    let new_impl = parse_keyboard_implementation(&implementation);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut registered = CANCEL_REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
+        let result = switch_keyboard_implementation(&app, &implementation, &mut registered);
+        reconcile_cancel_shortcut(&app, &mut registered);
+        result
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn switch_keyboard_implementation(
+    app: &AppHandle,
+    implementation: &str,
+    registered: &mut Option<CancelRegistration>,
+) -> Result<ImplementationChangeResult, String> {
+    let current_impl = get_settings(app).keyboard_implementation;
+    let new_impl = parse_keyboard_implementation(implementation);
 
     // If same implementation, nothing to do
     if current_impl == new_impl {
@@ -377,23 +473,24 @@ pub fn change_keyboard_implementation_setting(
     );
 
     // Unregister all shortcuts from the current implementation
-    unregister_all_shortcuts(&app, current_impl);
+    clear_cancel_registration(app, registered)?;
+    unregister_all_shortcuts(app, current_impl);
 
     // Update the setting
-    let mut settings = settings::get_settings(&app);
+    let mut settings = settings::get_settings(app);
     settings.keyboard_implementation = new_impl;
-    settings::write_settings(&app, settings);
+    settings::write_settings(app, settings);
 
     // Carbon fallback registrations use the Tauri plugin. Remove them before
     // registering the full Tauri implementation to avoid duplicate conflicts.
     if new_impl == KeyboardImplementation::Tauri {
-        crate::secure_input::reconcile_fallback(&app);
+        crate::secure_input::reconcile_fallback(app);
     }
 
     // Initialize new implementation if needed (HandyKeys needs state)
-    if new_impl == KeyboardImplementation::HandyKeys && initialize_handy_keys_with_rollback(&app)? {
+    if new_impl == KeyboardImplementation::HandyKeys && initialize_handy_keys_with_rollback(app)? {
         // Shortcuts already registered during init.
-        crate::secure_input::reconcile_fallback(&app);
+        crate::secure_input::reconcile_fallback(app);
         return Ok(ImplementationChangeResult {
             success: true,
             reset_bindings: vec![],
@@ -401,8 +498,8 @@ pub fn change_keyboard_implementation_setting(
     }
 
     // Register all shortcuts with new implementation, resetting invalid ones
-    let reset_bindings = register_all_shortcuts_for_implementation(&app, new_impl);
-    crate::secure_input::reconcile_fallback(&app);
+    let reset_bindings = register_all_shortcuts_for_implementation(app, new_impl);
+    crate::secure_input::reconcile_fallback(app);
 
     // Emit event to notify frontend of the change
     let _ = app.emit(
@@ -476,13 +573,7 @@ fn unregister_all_shortcuts(app: &AppHandle, implementation: KeyboardImplementat
             continue;
         }
 
-        let result = match implementation {
-            KeyboardImplementation::Tauri => tauri_impl::unregister_shortcut(app, binding),
-            KeyboardImplementation::HandyKeys => handy_keys::unregister_shortcut(app, binding),
-            KeyboardImplementation::None => Ok(()),
-        };
-
-        if let Err(e) = result {
+        if let Err(e) = unregister_with(app, implementation, binding) {
             warn!(
                 "Failed to unregister shortcut '{}' during switch: {}",
                 id, e
@@ -535,13 +626,7 @@ fn register_all_shortcuts_for_implementation(
         }
 
         // Register with the appropriate implementation
-        let result = match implementation {
-            KeyboardImplementation::Tauri => tauri_impl::register_shortcut(app, binding),
-            KeyboardImplementation::HandyKeys => handy_keys::register_shortcut(app, binding),
-            KeyboardImplementation::None => Ok(()),
-        };
-
-        if let Err(e) = result {
+        if let Err(e) = register_with(app, implementation, binding) {
             error!(
                 "Failed to register shortcut '{}' for {:?}: {}",
                 id, implementation, e

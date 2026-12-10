@@ -616,7 +616,6 @@ impl ShortcutAction for TranscribeAction {
         );
         debug!("Microphone mode - always_on: {}", is_always_on);
 
-        let mut recording_error: Option<anyhow::Error> = None;
         let recording_start_time = Instant::now();
         match rm.try_start_recording(&binding_id, vad_policy) {
             Ok(readiness) => {
@@ -667,26 +666,20 @@ impl ShortcutAction for TranscribeAction {
                         rm_clone.apply_mute();
                     }
                 });
+
+                // Dynamically register the cancel shortcut in a separate task to avoid deadlock
+                shortcut::register_cancel_shortcut(app, generation);
             }
             Err(e) => {
                 debug!("Failed to start recording: {}", e);
-                recording_error = Some(e);
-            }
-        }
-
-        if recording_error.is_none() {
-            // Dynamically register the cancel shortcut in a separate task to avoid deadlock
-            shortcut::register_cancel_shortcut(app);
-        } else {
-            // Starting failed (for example due to blocked microphone permissions).
-            // Revert UI state so we don't stay stuck in the recording overlay.
-            tm.cancel_stream();
-            set_tray_state(app, TrayIconState::Idle);
-            if let Some(err) = recording_error {
+                // Starting failed (for example due to blocked microphone permissions).
+                // Revert UI state so we don't stay stuck in the recording overlay.
+                tm.cancel_stream();
+                set_tray_state(app, TrayIconState::Idle);
                 notices::raise(
                     app,
-                    Notice::new(recording_notice_code(&err), NoticeSource::Dictation)
-                        .with_detail(format!("{err:#}")),
+                    Notice::new(recording_notice_code(&e), NoticeSource::Dictation)
+                        .with_detail(format!("{e:#}")),
                 );
             }
         }
@@ -1050,19 +1043,6 @@ impl ShortcutAction for TranscribeAction {
     }
 }
 
-// Cancel Action
-struct CancelAction;
-
-impl ShortcutAction for CancelAction {
-    fn start(&self, app: &AppHandle, _binding_id: &str, _shortcut_str: &str) {
-        utils::cancel_current_operation(app);
-    }
-
-    fn stop(&self, _app: &AppHandle, _binding_id: &str, _shortcut_str: &str) {
-        // Nothing to do on stop for cancel
-    }
-}
-
 // Test Action
 struct TestAction;
 
@@ -1098,10 +1078,6 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
     map.insert(
         "transcribe_with_post_process".to_string(),
         Arc::new(TranscribeAction { post_process: true }) as Arc<dyn ShortcutAction>,
-    );
-    map.insert(
-        "cancel".to_string(),
-        Arc::new(CancelAction) as Arc<dyn ShortcutAction>,
     );
     map.insert(
         "test".to_string(),

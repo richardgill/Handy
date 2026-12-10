@@ -207,7 +207,7 @@ enum Effect {
 /// Commands processed sequentially by the coordinator thread.
 enum Command {
     Input(InputEvent),
-    Cancel { recording_was_active: bool },
+    Cancel { generation: Option<u64> },
     ProcessingFinished,
 }
 
@@ -500,6 +500,10 @@ impl CoordinatorState {
         None
     }
 
+    fn accepts_shortcut_cancel(&self, generation: u64, active: Option<u64>) -> bool {
+        matches!(self.stage, Stage::Recording(_)) && active == Some(generation)
+    }
+
     fn on_cancel(&mut self, recording_was_active: bool) {
         self.pending_release = None;
         // An explicit cancel abandons any remembered start too — the user
@@ -623,15 +627,14 @@ impl TranscriptionCoordinator {
                                 run_effect(&app, &mut state, effect);
                             }
                         }
-                        Command::Cancel {
-                            recording_was_active,
-                        } => {
-                            // A cancel while transcribing ends the take too.
-                            let busy =
-                                recording_was_active || matches!(state.stage, Stage::Processing);
-                            state.on_cancel(recording_was_active);
-                            if busy {
-                                emit_recording_phase(&app, RecordingPhase::Cancelled);
+                        Command::Cancel { generation } => {
+                            if generation.is_none_or(|generation| {
+                                state.accepts_shortcut_cancel(
+                                    generation,
+                                    crate::shortcut::cancel_session(),
+                                )
+                            }) {
+                                apply_cancel(&app, &mut state);
                             }
                         }
                         Command::ProcessingFinished => {
@@ -713,14 +716,13 @@ impl TranscriptionCoordinator {
         }
     }
 
-    pub fn notify_cancel(&self, recording_was_active: bool) {
-        if self
-            .tx
-            .send(Command::Cancel {
-                recording_was_active,
-            })
-            .is_err()
-        {
+    /// Without a recording generation, cancel can also stop processing.
+    pub(crate) fn request_cancel(app: &AppHandle, generation: Option<u64>) {
+        let Some(coordinator) = app.try_state::<Self>() else {
+            warn!("TranscriptionCoordinator is not initialized");
+            return;
+        };
+        if coordinator.tx.send(Command::Cancel { generation }).is_err() {
             warn!("Transcription coordinator channel closed");
         }
     }
@@ -729,6 +731,16 @@ impl TranscriptionCoordinator {
         if self.tx.send(Command::ProcessingFinished).is_err() {
             warn!("Transcription coordinator channel closed");
         }
+    }
+}
+
+fn apply_cancel(app: &AppHandle, state: &mut CoordinatorState) {
+    let recording_was_active = crate::utils::cancel_current_operation(app);
+    // A cancel while transcribing ends the take too.
+    let busy = recording_was_active || matches!(state.stage, Stage::Processing);
+    state.on_cancel(recording_was_active);
+    if busy {
+        emit_recording_phase(app, RecordingPhase::Cancelled);
     }
 }
 
@@ -1565,6 +1577,21 @@ mod tests {
             state.on_input(input(mode, true), t0 + ms(2000)),
             Some(Effect::Start { .. })
         ));
+    }
+
+    #[test]
+    fn shortcut_cancel_only_applies_to_its_recording() {
+        let mode = ShortcutActivation::Toggle;
+        let mut state = CoordinatorState::new();
+        let t0 = Instant::now();
+        state.on_input(input(mode, true), t0);
+        assert!(state.accepts_shortcut_cancel(1, Some(1)));
+        state.on_input(input(mode, true), t0 + ms(200));
+        assert!(!state.accepts_shortcut_cancel(1, Some(1)));
+        state.on_processing_finished();
+        state.on_input(input(mode, true), t0 + ms(400));
+        assert!(!state.accepts_shortcut_cancel(1, Some(2)));
+        assert!(state.accepts_shortcut_cancel(2, Some(2)));
     }
 
     /// Switching to toggle while an unlocked hold recording is running must not
