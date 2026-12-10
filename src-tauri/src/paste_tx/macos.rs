@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use log::{error, info};
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, AnyThread, DefinedClass};
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString, NSWorkspace};
 use objc2_foundation::{NSArray, NSInteger, NSObject, NSString};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -60,21 +60,20 @@ define_class!(
             let ivars = self.ivars();
             // SAFETY: NSPasteboardTypeString is a read-only framework static.
             let is_text = unsafe { data_type.isEqualToString(NSPasteboardTypeString) };
-            // Only a text read counts as a receipt: a request for one of the
-            // concealment marker types is a clipboard manager inspecting the
-            // markers, not the paste target reading the transcript.
-            if is_text {
-                if let Ok(mut state) = ivars.state.lock() {
-                    state.record_receipt(Instant::now());
-                }
-            }
             let payload = if is_text {
                 NSString::from_str(&ivars.text)
             } else {
                 // Concealment marker types are never handed out.
                 NSString::from_str("")
             };
-            let _ = pasteboard.setString_forType(&payload, data_type);
+            // Only a text read counts as a receipt: a request for one of the
+            // concealment marker types is a clipboard manager inspecting the
+            // markers, not the paste target reading the transcript.
+            if pasteboard.setString_forType(&payload, data_type) && is_text {
+                if let Ok(mut state) = ivars.state.lock() {
+                    state.record_receipt(Instant::now());
+                }
+            }
         }
 
         #[unsafe(method(pasteboardChangedOwner:))]
@@ -99,8 +98,8 @@ struct MacPending {
     saved_image: Option<tauri::image::Image<'static>>,
     change_count: NSInteger,
     provider: Option<Retained<HandyPasteProvider>>,
-    auto_submit: bool,
-    auto_submit_key: AutoSubmitKey,
+    submit_key: Option<AutoSubmitKey>,
+    explicit_target: Option<i32>,
     /// ClipboardHandling::CopyToClipboard — instead of restoring, settle by
     /// re-writing the transcript as plain text (without the concealment
     /// markers), so clipboard managers record it and it outlives the promise.
@@ -132,22 +131,32 @@ fn settle(
     }
     p.settled = true;
 
-    let (receipt_seen, ownership_lost) = match p.state.lock() {
-        Ok(st) => (st.any_receipt_after_injection(), st.ownership_lost),
-        Err(_) => (false, true),
+    let (receipt_seen, ownership_lost, injection_failed) = match p.state.lock() {
+        Ok(st) => (
+            st.any_receipt_after_injection(),
+            st.ownership_lost,
+            st.injection_failed,
+        ),
+        Err(_) => (false, true, true),
     };
 
     // Auto-submit only once the target demonstrably read the transcript;
     // pressing Enter after an unconfirmed paste could submit stale content.
-    if p.auto_submit && receipt_seen {
+    let explicit_target_ready = p
+        .explicit_target
+        .is_none_or(|pid| !injection_failed && !ownership_lost && frontmost_pid() == Some(pid));
+    if let Some(key) = p
+        .submit_key
+        .filter(|_| receipt_seen && explicit_target_ready)
+    {
         match enigo {
             Some(e) => {
-                let _ = send_return_key(e, p.auto_submit_key);
+                let _ = send_return_key(e, key);
             }
             None => {
                 if let Some(enigo_state) = app_handle.try_state::<EnigoState>() {
                     if let Ok(mut e) = enigo_state.0.lock() {
-                        let _ = send_return_key(&mut e, p.auto_submit_key);
+                        let _ = send_return_key(&mut e, key);
                     }
                 }
             }
@@ -253,19 +262,30 @@ fn spawn_waiter(pending: Arc<Mutex<MacPending>>, app_handle: AppHandle) {
     });
 }
 
+fn frontmost_pid() -> Option<i32> {
+    NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .map(|app| app.processIdentifier())
+}
+
 pub(super) fn run(
     text: &str,
     app_handle: &AppHandle,
     paste_method: &PasteMethod,
     enigo: &mut enigo::Enigo,
-    auto_submit: bool,
-    auto_submit_key: AutoSubmitKey,
+    submit_key: Option<AutoSubmitKey>,
     clipboard_handling: ClipboardHandling,
+    explicit: bool,
 ) -> Result<(), String> {
     // Settle any previous transaction first so the snapshot below captures the
     // user's original clipboard, not the previous transcript.
     flush_pending(app_handle, enigo);
 
+    let explicit_target = if explicit {
+        Some(frontmost_pid().ok_or("No focused application for Stop & Submit")?)
+    } else {
+        None
+    };
     let clipboard = app_handle.clipboard();
     let saved_text = clipboard.read_text().ok().filter(|t| !t.is_empty());
     // Only probe for an image when there is no text; reading an image decodes
@@ -321,8 +341,8 @@ pub(super) fn run(
         saved_image,
         change_count,
         provider: Some(provider),
-        auto_submit,
-        auto_submit_key,
+        submit_key,
+        explicit_target,
         preserve_transcript: clipboard_handling == ClipboardHandling::CopyToClipboard,
         transcript: text.to_string(),
         settled: false,

@@ -224,6 +224,7 @@ impl HandyKeysState {
 
     /// Register a shortcut binding
     pub fn register(&self, binding: &ShortcutBinding) -> Result<(), String> {
+        super::ensure_backend_binding(&binding.id)?;
         let (tx, rx) = mpsc::channel();
         self.command_sender
             .lock()
@@ -241,6 +242,7 @@ impl HandyKeysState {
 
     /// Unregister a shortcut binding
     pub fn unregister(&self, binding: &ShortcutBinding) -> Result<(), String> {
+        super::ensure_backend_binding(&binding.id)?;
         let (tx, rx) = mpsc::channel();
         self.command_sender
             .lock()
@@ -424,9 +426,9 @@ pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
     let default_bindings = settings::get_default_settings().bindings;
     let user_settings = settings::load_or_create_app_settings(app);
 
-    // Register all bindings except cancel (which is dynamic)
+    // Register the default bindings that aren't managed by the recording lifecycle.
     for (id, default_binding) in default_bindings {
-        if id == "cancel" {
+        if super::is_recording_only_binding(&id) {
             continue;
         }
         // Skip post-processing shortcut when the feature is disabled

@@ -874,8 +874,27 @@ pub(crate) fn send_return_key(enigo: &mut Enigo, key_type: AutoSubmitKey) -> Res
     Ok(())
 }
 
-fn should_send_auto_submit(auto_submit: bool, paste_method: PasteMethod) -> bool {
-    auto_submit && paste_method != PasteMethod::None
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteSubmit {
+    Configured,
+    #[cfg(any(test, target_os = "macos"))]
+    ExplicitReturn,
+}
+
+impl PasteSubmit {
+    fn key(self, settings: &AppSettings, _text: &str) -> Option<AutoSubmitKey> {
+        match self {
+            Self::Configured => (settings.auto_submit
+                && settings.paste_method != PasteMethod::None)
+                .then_some(settings.auto_submit_key),
+            #[cfg(any(test, target_os = "macos"))]
+            Self::ExplicitReturn => (matches!(
+                settings.paste_method,
+                PasteMethod::CtrlV | PasteMethod::CtrlShiftV | PasteMethod::ShiftInsert
+            ) && !_text.trim().is_empty())
+            .then_some(AutoSubmitKey::Enter),
+        }
+    }
 }
 
 /// What [`paste`] did with the text.
@@ -899,7 +918,11 @@ fn sends_keys(paste_method: PasteMethod) -> bool {
 
 /// Pastes `text` into the focused app. Call from a worker thread, never the main
 /// thread: it sleeps between steps (input injection hops via `with_enigo`).
-pub fn paste(text: String, app_handle: AppHandle) -> Result<PasteOutcome, String> {
+pub fn paste(
+    text: String,
+    app_handle: AppHandle,
+    submit: PasteSubmit,
+) -> Result<PasteOutcome, String> {
     let _paste = PASTE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let settings = get_settings(&app_handle);
 
@@ -908,7 +931,7 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<PasteOutcome, String
     // paste still runs as usual; only what Handy reports changes.
     let blocked =
         sends_keys(settings.paste_method) && crate::utils::foreground_window_is_elevated();
-    let result = paste_as_configured(text, app_handle, settings);
+    let result = paste_as_configured(text, app_handle, settings, submit);
     if !blocked {
         return result.map(|()| PasteOutcome::Pasted);
     }
@@ -922,7 +945,9 @@ fn paste_as_configured(
     text: String,
     app_handle: AppHandle,
     settings: AppSettings,
+    submit: PasteSubmit,
 ) -> Result<(), String> {
+    let submit_key = submit.key(&settings, &text);
     let paste_method = settings.paste_method;
     let paste_delay_ms = settings.paste_delay_ms;
     let paste_delay_after_ms = settings.paste_delay_after_ms;
@@ -958,28 +983,31 @@ fn paste_as_configured(
             // On success it fully handles the paste (including auto-submit and
             // clipboard handling) asynchronously; on failure fall through to
             // the legacy path untouched.
+            #[cfg(target_os = "macos")]
+            let explicit = submit == PasteSubmit::ExplicitReturn && submit_key.is_some();
+            #[cfg(target_os = "windows")]
+            let explicit = false;
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            if settings.reliable_paste {
+            if settings.reliable_paste || explicit {
                 // Runs entirely on the main thread, as it requires.
                 let (text, app) = (text.clone(), app_handle.clone());
-                let (auto_submit, auto_submit_key, clipboard_handling) = (
-                    settings.auto_submit,
-                    settings.auto_submit_key,
-                    settings.clipboard_handling,
-                );
+                let clipboard_handling = settings.clipboard_handling;
                 let reliable_result = with_enigo(&app_handle, move |enigo| {
                     crate::paste_tx::try_reliable_paste(
                         &text,
                         &app,
                         &paste_method,
                         enigo,
-                        auto_submit,
-                        auto_submit_key,
+                        submit_key,
                         clipboard_handling,
+                        #[cfg(target_os = "macos")]
+                        explicit,
                     )
                 });
                 match reliable_result {
                     Ok(()) => return Ok(()),
+                    // The legacy path cannot tell whether the paste arrived.
+                    Err(e) if explicit => return Err(e),
                     Err(e) => {
                         log::warn!("Reliable paste unavailable ({e}); falling back to legacy paste")
                     }
@@ -1003,12 +1031,9 @@ fn paste_as_configured(
         }
     }
 
-    if should_send_auto_submit(settings.auto_submit, paste_method) {
+    if let Some(key) = submit_key {
         std::thread::sleep(Duration::from_millis(50));
-        let auto_submit_key = settings.auto_submit_key;
-        if let Err(error) = with_enigo(&app_handle, move |enigo| {
-            send_return_key(enigo, auto_submit_key)
-        }) {
+        if let Err(error) = with_enigo(&app_handle, move |enigo| send_return_key(enigo, key)) {
             log::warn!("Paste succeeded, but auto-submit failed: {error}");
         }
     }
@@ -1122,22 +1147,36 @@ e.g. 28:1 28:0 means pressing on the Enter button on a standard US keyboard.
     }
 
     #[test]
-    fn auto_submit_requires_setting_enabled() {
-        assert!(!should_send_auto_submit(false, PasteMethod::CtrlV));
-        assert!(!should_send_auto_submit(false, PasteMethod::Direct));
-    }
-
-    #[test]
-    fn auto_submit_skips_none_paste_method() {
-        assert!(!should_send_auto_submit(true, PasteMethod::None));
-    }
-
-    #[test]
-    fn auto_submit_runs_for_active_paste_methods() {
-        assert!(should_send_auto_submit(true, PasteMethod::CtrlV));
-        assert!(should_send_auto_submit(true, PasteMethod::Direct));
-        assert!(should_send_auto_submit(true, PasteMethod::CtrlShiftV));
-        assert!(should_send_auto_submit(true, PasteMethod::ShiftInsert));
+    fn submit_is_scoped_to_the_stop_that_requested_it() {
+        use AutoSubmitKey::{CmdEnter, Enter};
+        use PasteMethod::*;
+        use PasteSubmit::*;
+        let mut settings = crate::settings::get_default_settings();
+        for (intent, enabled, method, text, expected) in [
+            (Configured, false, CtrlV, "hello", Option::None),
+            (Configured, false, Direct, "hello", Option::None),
+            (Configured, true, None, "hello", Option::None),
+            (Configured, true, CtrlV, "hello", Some(CmdEnter)),
+            (Configured, true, CtrlShiftV, "hello", Some(CmdEnter)),
+            (Configured, true, ShiftInsert, "hello", Some(CmdEnter)),
+            (Configured, true, Direct, "hello", Some(CmdEnter)),
+            (Configured, true, ExternalScript, "hello", Some(CmdEnter)),
+            (ExplicitReturn, false, CtrlV, "hello", Some(Enter)),
+            (ExplicitReturn, true, CtrlV, "hello", Some(Enter)),
+            (ExplicitReturn, true, CtrlV, "  ", Option::None),
+            (ExplicitReturn, true, None, "hello", Option::None),
+            (ExplicitReturn, true, Direct, "hello", Option::None),
+            (ExplicitReturn, true, ExternalScript, "hello", Option::None),
+        ] {
+            settings.auto_submit = enabled;
+            settings.auto_submit_key = CmdEnter;
+            settings.paste_method = method;
+            assert_eq!(
+                intent.key(&settings, text),
+                expected,
+                "{intent:?} / {method:?} / {text:?}"
+            );
+        }
     }
 
     #[test]

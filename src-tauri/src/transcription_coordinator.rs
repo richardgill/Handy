@@ -1,6 +1,9 @@
 use crate::actions::ACTION_MAP;
+use crate::clipboard::PasteSubmit;
 use crate::managers::audio::AudioRecordingManager;
 use crate::settings::ShortcutActivation;
+#[cfg(target_os = "macos")]
+use crate::shortcut::stop_and_submit::StopAndSubmit;
 use log::{debug, error, warn};
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -201,13 +204,18 @@ enum Effect {
     Stop {
         binding_id: String,
         hotkey_string: String,
+        submit: PasteSubmit,
     },
 }
 
 /// Commands processed sequentially by the coordinator thread.
 enum Command {
     Input(InputEvent),
-    Cancel { recording_was_active: bool },
+    #[cfg(target_os = "macos")]
+    StopAndSubmit(u64),
+    Cancel {
+        recording_was_active: bool,
+    },
     ProcessingFinished,
 }
 
@@ -255,6 +263,8 @@ fn classify_ptt_event(
 ///   short tap locks the session, and the next press stops
 struct CoordinatorState {
     stage: Stage,
+    #[cfg(any(test, target_os = "macos"))]
+    take: u64,
     hold: Option<Hold>,
     last_press: Option<Instant>,
     pending_release: Option<PendingRelease>,
@@ -265,6 +275,8 @@ impl CoordinatorState {
     fn new() -> Self {
         Self {
             stage: Stage::Idle,
+            #[cfg(any(test, target_os = "macos"))]
+            take: 0,
             hold: None,
             last_press: None,
             pending_release: None,
@@ -401,7 +413,11 @@ impl CoordinatorState {
                     // hold mode (the setting changed mid-recording) — otherwise
                     // nothing but Escape could stop it.
                     if self.is_locked() || input.mode == ShortcutActivation::Toggle {
-                        return Some(self.begin_processing(input.binding_id, input.hotkey_string));
+                        return Some(self.begin_processing(
+                            input.binding_id,
+                            input.hotkey_string,
+                            PasteSubmit::Configured,
+                        ));
                     }
                     // The key is still held (its release will end this
                     // recording), so a repeated press means nothing.
@@ -491,13 +507,29 @@ impl CoordinatorState {
             // stopping is the safe reading (it is what push-to-talk always did).
             .unwrap_or(Duration::MAX);
         if held >= threshold {
-            return Some(self.begin_processing(binding_id, hotkey_string));
+            return Some(self.begin_processing(binding_id, hotkey_string, PasteSubmit::Configured));
         }
         if let Some(hold) = &mut self.hold {
             debug!("Tap ({held:?}) for '{binding_id}': recording locked on until the next press");
             hold.locked = true;
         }
         None
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn on_stop_and_submit(&mut self, take: u64) -> Option<Effect> {
+        let Stage::Recording(binding_id) = &self.stage else {
+            return None;
+        };
+        if take != self.take {
+            return None;
+        }
+
+        Some(self.begin_processing(
+            binding_id.clone(),
+            "stop_and_submit".into(),
+            PasteSubmit::ExplicitReturn,
+        ))
     }
 
     fn on_cancel(&mut self, recording_was_active: bool) {
@@ -550,6 +582,10 @@ impl CoordinatorState {
         locked: bool,
     ) -> Effect {
         self.stage = Stage::Recording(binding_id.clone());
+        #[cfg(any(test, target_os = "macos"))]
+        {
+            self.take += 1;
+        }
         self.hold = Some(Hold { pressed_at, locked });
         Effect::Start {
             binding_id,
@@ -557,12 +593,19 @@ impl CoordinatorState {
         }
     }
 
-    fn begin_processing(&mut self, binding_id: String, hotkey_string: String) -> Effect {
+    fn begin_processing(
+        &mut self,
+        binding_id: String,
+        hotkey_string: String,
+        submit: PasteSubmit,
+    ) -> Effect {
         self.stage = Stage::Processing;
+        self.pending_release = None;
         self.hold = None;
         Effect::Stop {
             binding_id,
             hotkey_string,
+            submit,
         }
     }
 }
@@ -612,15 +655,21 @@ impl TranscriptionCoordinator {
                     };
 
                     let was_locked = state.is_recording_locked();
-                    match cmd {
+                    let effect = match cmd {
                         Command::Input(input) => {
                             // Hold durations are measured edge-to-edge via the
                             // sender's stamp, so time spent blocked in a prior
                             // effect (first-activation mic init) cannot turn a
                             // tap into a hold (#2089).
                             let now = input.received_at;
-                            if let Some(effect) = state.on_input(input, now) {
-                                run_effect(&app, &mut state, effect);
+                            state.on_input(input, now)
+                        }
+                        #[cfg(target_os = "macos")]
+                        Command::StopAndSubmit(take) => {
+                            if app.state::<Arc<AudioRecordingManager>>().is_recording() {
+                                state.on_stop_and_submit(take)
+                            } else {
+                                None
                             }
                         }
                         Command::Cancel {
@@ -630,15 +679,17 @@ impl TranscriptionCoordinator {
                             let busy =
                                 recording_was_active || matches!(state.stage, Stage::Processing);
                             state.on_cancel(recording_was_active);
+                            #[cfg(target_os = "macos")]
+                            StopAndSubmit::disarm(&app);
                             if busy {
                                 emit_recording_phase(&app, RecordingPhase::Cancelled);
                             }
+                            None
                         }
-                        Command::ProcessingFinished => {
-                            if let Some(effect) = state.on_processing_finished() {
-                                run_effect(&app, &mut state, effect);
-                            }
-                        }
+                        Command::ProcessingFinished => state.on_processing_finished(),
+                    };
+                    if let Some(effect) = effect {
+                        run_effect(&app, &mut state, effect);
                     }
                     if !was_locked && state.is_recording_locked() {
                         emit_recording_phase(&app, RecordingPhase::Locked);
@@ -713,6 +764,13 @@ impl TranscriptionCoordinator {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn send_stop_and_submit(&self, take: u64) {
+        if self.tx.send(Command::StopAndSubmit(take)).is_err() {
+            warn!("Transcription coordinator channel closed");
+        }
+    }
+
     pub fn notify_cancel(&self, recording_was_active: bool) {
         if self
             .tx
@@ -738,17 +796,22 @@ fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
             binding_id,
             hotkey_string,
         } => {
+            #[cfg(target_os = "macos")]
+            StopAndSubmit::prepare(app);
             let started = start(app, &binding_id, &hotkey_string);
             state.on_start_result(&binding_id, started);
             if started {
+                #[cfg(target_os = "macos")]
+                StopAndSubmit::arm(app, state.take);
                 emit_recording_phase(app, RecordingPhase::Started);
             }
         }
         Effect::Stop {
             binding_id,
             hotkey_string,
+            submit,
         } => {
-            stop(app, &binding_id, &hotkey_string);
+            stop(app, &binding_id, &hotkey_string, submit);
             emit_recording_phase(app, RecordingPhase::Stopped);
         }
     }
@@ -771,12 +834,12 @@ fn start(app: &AppHandle, binding_id: &str, hotkey_string: &str) -> bool {
     recording
 }
 
-fn stop(app: &AppHandle, binding_id: &str, hotkey_string: &str) {
+fn stop(app: &AppHandle, binding_id: &str, hotkey_string: &str, submit: PasteSubmit) {
     let Some(action) = ACTION_MAP.get(binding_id) else {
         warn!("No action in ACTION_MAP for '{binding_id}'");
         return;
     };
-    action.stop(app, binding_id, hotkey_string);
+    action.stop(app, binding_id, hotkey_string, submit);
 }
 
 #[cfg(test)]
@@ -1344,7 +1407,10 @@ mod tests {
         // Seconds later the user presses again to finish.
         assert!(matches!(
             state.on_input(input(mode, true), t0 + ms(5000)),
-            Some(Effect::Stop { .. })
+            Some(Effect::Stop {
+                submit: PasteSubmit::Configured,
+                ..
+            })
         ));
         assert_eq!(state.stage, Stage::Processing);
         // The release of that stopping press lands in the busy window and is
@@ -1352,6 +1418,46 @@ mod tests {
         assert!(state.on_input(input(mode, false), t0 + ms(5080)).is_none());
         assert!(state.on_processing_finished().is_none());
         assert_eq!(state.stage, Stage::Idle);
+    }
+
+    #[test]
+    fn stop_and_submit_finishes_the_active_binding_once() {
+        for binding in ["transcribe", "transcribe_with_post_process"] {
+            let mut state = CoordinatorState::new();
+            let t0 = Instant::now();
+            let mode = ShortcutActivation::HoldOrToggle;
+            assert!(state.on_stop_and_submit(0).is_none());
+
+            let mut start = input(mode, true);
+            start.binding_id = binding.into();
+            state.on_input(start, t0);
+            let mut release = input(mode, false);
+            release.binding_id = binding.into();
+            state.on_input(release, t0 + ms(800));
+            let take = state.take;
+            assert!(matches!(
+                state.on_stop_and_submit(take),
+                Some(Effect::Stop { binding_id, submit: PasteSubmit::ExplicitReturn, .. }) if binding_id == binding
+            ));
+            assert!(state.on_grace_expired().is_none());
+            assert!(state.on_stop_and_submit(take).is_none());
+            assert!(state.on_processing_finished().is_none());
+        }
+    }
+
+    #[test]
+    fn a_stop_and_submit_from_a_cancelled_take_cannot_end_the_next_one() {
+        let mut state = CoordinatorState::new();
+        let t0 = Instant::now();
+        let mode = ShortcutActivation::Toggle;
+        state.on_input(input(mode, true), t0);
+        let cancelled = state.take;
+        state.on_cancel(true);
+        assert!(state.on_stop_and_submit(cancelled).is_none());
+
+        state.on_input(input(mode, true), t0 + ms(5000));
+        assert!(state.on_stop_and_submit(cancelled).is_none());
+        assert!(matches!(state.stage, Stage::Recording(_)));
     }
 
     /// Regression for #2089: the first activation after startup blocks the

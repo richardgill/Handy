@@ -11,6 +11,8 @@
 
 mod handler;
 pub mod handy_keys;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod stop_and_submit;
 pub mod tauri_impl;
 
 use log::{debug, error, info, warn};
@@ -25,9 +27,20 @@ use crate::settings::{
     self, get_settings, AutoSubmitKey, ChineseScript, ClipboardHandling, KeyboardImplementation,
     LLMPrompt, LanguageDetectionMode, OverlayPosition, OverlayStyle, PasteMethod,
     ShortcutActivation, ShortcutBinding, SoundTheme, Theme, TypingTool, VadBackend,
-    APPLE_INTELLIGENCE_PROVIDER_ID,
+    APPLE_INTELLIGENCE_PROVIDER_ID, STOP_AND_SUBMIT_BINDING_ID,
 };
 use crate::tray;
+
+fn is_recording_only_binding(id: &str) -> bool {
+    matches!(id, "cancel" | STOP_AND_SUBMIT_BINDING_ID)
+}
+
+fn ensure_backend_binding(id: &str) -> Result<(), String> {
+    if id == STOP_AND_SUBMIT_BINDING_ID {
+        return Err("Stop & Submit is captured only by its recording tap".into());
+    }
+    Ok(())
+}
 
 // Note: Commands are accessed via shortcut::handy_keys:: in lib.rs
 
@@ -81,6 +94,8 @@ pub fn register_cancel_shortcut(app: &AppHandle) {
 
 /// Unregister the cancel shortcut (called when recording stops)
 pub fn unregister_cancel_shortcut(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    stop_and_submit::StopAndSubmit::disarm(app);
     crate::secure_input::unregister_cancel_fallback(app);
 
     CANCEL_REQUESTED.store(false, Ordering::SeqCst);
@@ -171,6 +186,10 @@ pub fn change_binding(
     id: String,
     binding: String,
 ) -> Result<BindingResponse, String> {
+    if id == STOP_AND_SUBMIT_BINDING_ID {
+        return Err("Edit Stop & Submit in settings_store.json and restart Handy".into());
+    }
+
     // Reject empty bindings — every shortcut should have a value
     if binding.trim().is_empty() {
         return Err("Binding cannot be empty".to_string());
@@ -286,11 +305,10 @@ pub fn reset_binding(app: AppHandle, id: String) -> Result<BindingResponse, Stri
 
 /// Unregister every binding while the user is recording a new shortcut in
 /// the UI, so no existing shortcut can fire — or swallow the keystrokes —
-/// mid-capture. The "cancel" binding is untouched: it is managed dynamically
-/// by the recording lifecycle.
+/// mid-capture. Recording-only bindings are managed by the recording lifecycle.
 pub fn suspend_all_shortcuts(app: &AppHandle) {
     for (id, binding) in settings::get_bindings(app) {
-        if id == "cancel" {
+        if is_recording_only_binding(&id) {
             continue;
         }
         if let Err(e) = unregister_shortcut(app, binding) {
@@ -308,7 +326,7 @@ pub fn suspend_all_shortcuts(app: &AppHandle) {
 pub fn resume_all_shortcuts(app: &AppHandle) {
     let settings = get_settings(app);
     for (id, binding) in &settings.bindings {
-        if id == "cancel" {
+        if is_recording_only_binding(id) {
             continue;
         }
         if id == "transcribe_with_post_process" && !settings.post_process_enabled {
@@ -383,6 +401,11 @@ pub fn change_keyboard_implementation_setting(
     let mut settings = settings::get_settings(&app);
     settings.keyboard_implementation = new_impl;
     settings::write_settings(&app, settings);
+
+    #[cfg(target_os = "macos")]
+    if current_impl == KeyboardImplementation::HandyKeys {
+        stop_and_submit::StopAndSubmit::disarm(&app);
+    }
 
     // Carbon fallback registrations use the Tauri plugin. Remove them before
     // registering the full Tauri implementation to avoid duplicate conflicts.
@@ -471,8 +494,7 @@ fn unregister_all_shortcuts(app: &AppHandle, implementation: KeyboardImplementat
     let bindings = settings::get_bindings(app);
 
     for (id, binding) in bindings {
-        // Skip cancel shortcut as it's dynamically registered
-        if id == "cancel" {
+        if is_recording_only_binding(&id) {
             continue;
         }
 
@@ -501,8 +523,7 @@ fn register_all_shortcuts_for_implementation(
     let mut current_settings = settings::get_settings(app);
 
     for (id, default_binding) in &default_bindings {
-        // Skip cancel shortcut as it's dynamically registered
-        if id == "cancel" {
+        if is_recording_only_binding(id) {
             continue;
         }
 
@@ -1553,8 +1574,21 @@ pub async fn get_available_accelerators(
 
 #[cfg(test)]
 mod tests {
+    use super::{ensure_backend_binding, is_recording_only_binding, STOP_AND_SUBMIT_BINDING_ID};
     use handy_keys::Hotkey;
     use tauri_plugin_global_shortcut::Shortcut;
+
+    #[test]
+    fn stop_and_submit_is_excluded_from_ordinary_shortcut_backends() {
+        for (id, recording_only, backend_allowed) in [
+            (STOP_AND_SUBMIT_BINDING_ID, true, false),
+            ("cancel", true, true),
+            ("transcribe", false, true),
+        ] {
+            assert_eq!(is_recording_only_binding(id), recording_only, "{id}");
+            assert_eq!(ensure_backend_binding(id).is_ok(), backend_allowed, "{id}");
+        }
+    }
 
     #[test]
     fn compound_shortcut_keys_parse_on_both_backends() {

@@ -196,18 +196,24 @@ pub(crate) fn try_reliable_paste(
     app_handle: &tauri::AppHandle,
     paste_method: &crate::settings::PasteMethod,
     enigo: &mut enigo::Enigo,
-    auto_submit: bool,
-    auto_submit_key: crate::settings::AutoSubmitKey,
+    submit_key: Option<crate::settings::AutoSubmitKey>,
     clipboard_handling: crate::settings::ClipboardHandling,
+    #[cfg(target_os = "macos")] explicit: bool,
 ) -> Result<(), String> {
     platform::run(
         text,
         app_handle,
         paste_method,
         enigo,
-        auto_submit,
-        auto_submit_key,
+        #[cfg(target_os = "macos")]
+        submit_key,
+        #[cfg(target_os = "windows")]
+        submit_key.is_some(),
+        #[cfg(target_os = "windows")]
+        submit_key.unwrap_or_default(),
         clipboard_handling,
+        #[cfg(target_os = "macos")]
+        explicit,
     )
 }
 

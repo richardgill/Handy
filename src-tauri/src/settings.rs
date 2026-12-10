@@ -483,6 +483,8 @@ pub struct AppSettings {
     pub auto_submit: bool,
     #[serde(default)]
     pub auto_submit_key: AutoSubmitKey,
+    #[serde(default)]
+    pub stop_and_submit_enabled: bool,
     #[serde(default = "default_post_process_enabled")]
     pub post_process_enabled: bool,
     #[serde(default = "default_post_process_provider_id")]
@@ -955,6 +957,7 @@ fn ensure_post_process_defaults(settings: &mut AppSettings) -> bool {
 }
 
 pub const SETTINGS_STORE_PATH: &str = "settings_store.json";
+pub(crate) const STOP_AND_SUBMIT_BINDING_ID: &str = "stop_and_submit";
 
 pub fn get_default_settings() -> AppSettings {
     #[cfg(target_os = "windows")]
@@ -1007,6 +1010,18 @@ pub fn get_default_settings() -> AppSettings {
             current_binding: "escape".to_string(),
         },
     );
+    bindings.insert(
+        STOP_AND_SUBMIT_BINDING_ID.to_string(),
+        ShortcutBinding {
+            id: STOP_AND_SUBMIT_BINDING_ID.to_string(),
+            name: "Stop & Submit".to_string(),
+            description:
+                "Finishes the current recording, pastes the transcription, and presses Return."
+                    .to_string(),
+            default_binding: "enter".to_string(),
+            current_binding: "enter".to_string(),
+        },
+    );
 
     AppSettings {
         settings_schema_version: default_settings_schema_version(),
@@ -1043,6 +1058,7 @@ pub fn get_default_settings() -> AppSettings {
         clipboard_handling: ClipboardHandling::default(),
         auto_submit: default_auto_submit(),
         auto_submit_key: AutoSubmitKey::default(),
+        stop_and_submit_enabled: false,
         post_process_enabled: default_post_process_enabled(),
         post_process_provider_id: default_post_process_provider_id(),
         post_process_providers: default_post_process_providers(),
@@ -1149,12 +1165,8 @@ pub fn get_settings(app: &AppHandle) -> AppSettings {
         }
 
         // Merge in any bindings added since this store was written.
-        for (key, value) in get_default_settings().bindings {
-            if let std::collections::hash_map::Entry::Vacant(entry) = settings.bindings.entry(key) {
-                debug!("Adding missing binding: {}", entry.key());
-                entry.insert(value);
-                updated = true;
-            }
+        if merge_default_bindings(&mut settings) {
+            updated = true;
         }
 
         if updated {
@@ -1173,6 +1185,17 @@ pub fn get_settings(app: &AppHandle) -> AppSettings {
     }
 
     settings
+}
+
+fn merge_default_bindings(settings: &mut AppSettings) -> bool {
+    let previous_count = settings.bindings.len();
+    for (key, value) in get_default_settings().bindings {
+        if let std::collections::hash_map::Entry::Vacant(entry) = settings.bindings.entry(key) {
+            debug!("Adding missing binding: {}", entry.key());
+            entry.insert(value);
+        }
+    }
+    settings.bindings.len() != previous_count
 }
 
 /// Rebuilds settings from a store value that failed to deserialize as a whole.
@@ -1804,6 +1827,47 @@ mod tests {
                 default_settings_json()
             );
         }
+    }
+
+    #[test]
+    fn stop_and_submit_defaults_off_with_an_enter_binding() {
+        let defaults = get_default_settings();
+        let binding = &defaults.bindings[STOP_AND_SUBMIT_BINDING_ID];
+        assert!(!defaults.stop_and_submit_enabled);
+        assert_eq!(binding.id, STOP_AND_SUBMIT_BINDING_ID);
+        assert_eq!(binding.default_binding, "enter");
+        assert_eq!(binding.current_binding, "enter");
+
+        let old: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!old.stop_and_submit_enabled);
+    }
+
+    #[test]
+    fn stop_and_submit_merges_missing_binding_and_round_trips_a_saved_choice() {
+        let mut settings: AppSettings = serde_json::from_value(serde_json::json!({
+            "stop_and_submit_enabled": true
+        }))
+        .unwrap();
+        assert!(!settings.bindings.contains_key(STOP_AND_SUBMIT_BINDING_ID));
+        assert!(merge_default_bindings(&mut settings));
+        assert_eq!(
+            settings.bindings[STOP_AND_SUBMIT_BINDING_ID].current_binding,
+            "enter"
+        );
+        settings
+            .bindings
+            .get_mut(STOP_AND_SUBMIT_BINDING_ID)
+            .unwrap()
+            .current_binding = "return".to_string();
+
+        let stored = serde_json::to_value(settings).unwrap();
+        let mut reloaded: AppSettings = serde_json::from_value(stored).unwrap();
+        assert!(!merge_default_bindings(&mut reloaded));
+        assert!(reloaded.stop_and_submit_enabled);
+        assert_eq!(
+            reloaded.bindings[STOP_AND_SUBMIT_BINDING_ID].current_binding,
+            "return"
+        );
     }
 
     #[test]

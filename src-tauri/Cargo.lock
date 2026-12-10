@@ -2466,6 +2466,8 @@ dependencies = [
  "arboard",
  "chrono",
  "clap",
+ "core-foundation 0.10.1",
+ "core-graphics 0.25.0",
  "earshot",
  "enigo",
  "env_filter",
