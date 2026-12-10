@@ -210,6 +210,9 @@ transcribe-cpp = { version = "0.6.0", default-features = false, features = [
 [patch.crates-io]
 tao = { git = "https://github.com/cjpais/tao", rev = "c3bee28c1d446d95f08c95c3b6f8d4bde052b876" }
 tao-macros = { git = "https://github.com/cjpais/tao", rev = "c3bee28c1d446d95f08c95c3b6f8d4bde052b876" }
+# Release X11 grabs immediately instead of swallowing Escape until the next registration.
+# Drop when Tauri uses a release with https://github.com/tauri-apps/global-hotkey/pull/197.
+global-hotkey = { git = "https://github.com/tauri-apps/global-hotkey", rev = "11b352c5b77d6cd03fddc97bb951586f4d8fd927" }
 
 [dev-dependencies]
 tempfile = "3"

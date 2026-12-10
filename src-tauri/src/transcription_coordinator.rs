@@ -213,6 +213,11 @@ enum Command {
     Input(InputEvent),
     #[cfg(target_os = "macos")]
     StopAndSubmit(u64),
+    #[cfg(target_os = "linux")]
+    Cancel {
+        generation: Option<u64>,
+    },
+    #[cfg(not(target_os = "linux"))]
     Cancel {
         recording_was_active: bool,
     },
@@ -532,6 +537,11 @@ impl CoordinatorState {
         ))
     }
 
+    #[cfg(any(test, target_os = "linux"))]
+    fn accepts_shortcut_cancel(&self, generation: u64, active: Option<u64>) -> bool {
+        matches!(self.stage, Stage::Recording(_)) && active == Some(generation)
+    }
+
     fn on_cancel(&mut self, recording_was_active: bool) {
         self.pending_release = None;
         // An explicit cancel abandons any remembered start too — the user
@@ -672,18 +682,25 @@ impl TranscriptionCoordinator {
                                 None
                             }
                         }
+                        #[cfg(target_os = "linux")]
+                        Command::Cancel { generation } => {
+                            if generation.is_none_or(|generation| {
+                                state.accepts_shortcut_cancel(
+                                    generation,
+                                    crate::shortcut::cancel_session(),
+                                )
+                            }) {
+                                let recording_was_active =
+                                    crate::utils::cancel_recording_or_transcription(&app);
+                                finish_cancel(&app, &mut state, recording_was_active);
+                            }
+                            None
+                        }
+                        #[cfg(not(target_os = "linux"))]
                         Command::Cancel {
                             recording_was_active,
                         } => {
-                            // A cancel while transcribing ends the take too.
-                            let busy =
-                                recording_was_active || matches!(state.stage, Stage::Processing);
-                            state.on_cancel(recording_was_active);
-                            #[cfg(target_os = "macos")]
-                            StopAndSubmit::disarm(&app);
-                            if busy {
-                                emit_recording_phase(&app, RecordingPhase::Cancelled);
-                            }
+                            finish_cancel(&app, &mut state, recording_was_active);
                             None
                         }
                         Command::ProcessingFinished => state.on_processing_finished(),
@@ -771,6 +788,7 @@ impl TranscriptionCoordinator {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
     pub fn notify_cancel(&self, recording_was_active: bool) {
         if self
             .tx
@@ -783,10 +801,33 @@ impl TranscriptionCoordinator {
         }
     }
 
+    /// Without a recording generation, cancel can also stop processing.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn request_cancel(app: &AppHandle, generation: Option<u64>) {
+        let Some(coordinator) = app.try_state::<Self>() else {
+            warn!("TranscriptionCoordinator is not initialized");
+            return;
+        };
+        if coordinator.tx.send(Command::Cancel { generation }).is_err() {
+            warn!("Transcription coordinator channel closed");
+        }
+    }
+
     pub fn notify_processing_finished(&self) {
         if self.tx.send(Command::ProcessingFinished).is_err() {
             warn!("Transcription coordinator channel closed");
         }
+    }
+}
+
+fn finish_cancel(app: &AppHandle, state: &mut CoordinatorState, recording_was_active: bool) {
+    // A cancel while transcribing ends the take too.
+    let busy = recording_was_active || matches!(state.stage, Stage::Processing);
+    state.on_cancel(recording_was_active);
+    #[cfg(target_os = "macos")]
+    StopAndSubmit::disarm(app);
+    if busy {
+        emit_recording_phase(app, RecordingPhase::Cancelled);
     }
 }
 
@@ -1671,6 +1712,21 @@ mod tests {
             state.on_input(input(mode, true), t0 + ms(2000)),
             Some(Effect::Start { .. })
         ));
+    }
+
+    #[test]
+    fn shortcut_cancel_only_applies_to_its_recording() {
+        let mode = ShortcutActivation::Toggle;
+        let mut state = CoordinatorState::new();
+        let t0 = Instant::now();
+        state.on_input(input(mode, true), t0);
+        assert!(state.accepts_shortcut_cancel(1, Some(1)));
+        state.on_input(input(mode, true), t0 + ms(200));
+        assert!(!state.accepts_shortcut_cancel(1, Some(1)));
+        state.on_processing_finished();
+        state.on_input(input(mode, true), t0 + ms(400));
+        assert!(!state.accepts_shortcut_cancel(1, Some(2)));
+        assert!(state.accepts_shortcut_cancel(2, Some(2)));
     }
 
     /// Switching to toggle while an unlocked hold recording is running must not

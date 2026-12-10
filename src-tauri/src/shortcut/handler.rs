@@ -4,11 +4,13 @@
 //! used by both the Tauri and handy-keys implementations.
 
 use log::warn;
+#[cfg(not(target_os = "linux"))]
 use std::sync::Arc;
 use tauri::{AppHandle, Manager};
 
 use crate::actions::ACTION_MAP;
 use crate::clipboard::PasteSubmit;
+#[cfg(not(target_os = "linux"))]
 use crate::managers::audio::AudioRecordingManager;
 use crate::settings::get_settings;
 use crate::transcription_coordinator::is_transcribe_binding;
@@ -33,10 +35,19 @@ pub fn handle_shortcut_event(
     hotkey_string: &str,
     is_pressed: bool,
 ) {
-    let settings = get_settings(app);
+    #[cfg(target_os = "linux")]
+    if binding_id == "cancel" {
+        // Tauri's X11 event thread holds the plugin's shortcut map here.
+        // Never wait for recording teardown or backend registration from it.
+        if let (true, Some(generation)) = (is_pressed, super::cancel_session()) {
+            TranscriptionCoordinator::request_cancel(app, Some(generation));
+        }
+        return;
+    }
 
     // Transcribe bindings are handled by the coordinator.
     if is_transcribe_binding(binding_id) {
+        let settings = get_settings(app);
         if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
             coordinator.send_input(
                 binding_id,
@@ -59,10 +70,10 @@ pub fn handle_shortcut_event(
         return;
     };
 
-    // Cancel binding: only fires when recording and key is pressed
+    #[cfg(not(target_os = "linux"))]
     if binding_id == "cancel" {
-        let audio_manager = app.state::<Arc<AudioRecordingManager>>();
-        if audio_manager.is_recording() && is_pressed {
+        let recording_manager = app.state::<Arc<AudioRecordingManager>>();
+        if is_pressed && recording_manager.is_recording() {
             action.start(app, binding_id, hotkey_string);
         }
         return;
