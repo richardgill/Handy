@@ -11,6 +11,8 @@
 
 mod handler;
 pub mod handy_keys;
+#[cfg(target_os = "linux")]
+mod linux_stop_and_submit;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod stop_and_submit;
 pub mod tauri_impl;
@@ -20,8 +22,6 @@ use serde::Serialize;
 use specta::Type;
 #[cfg(not(target_os = "linux"))]
 use std::sync::atomic::AtomicBool;
-#[cfg(target_os = "linux")]
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
@@ -83,11 +83,6 @@ static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 #[cfg(not(target_os = "linux"))]
 static CANCEL_REGISTERED: Mutex<bool> = Mutex::new(false);
 
-/// The active recording's generation, or zero when cancel isn't requested.
-/// Written synchronously so reconciliation always sees the latest request.
-#[cfg(target_os = "linux")]
-static CANCEL_SESSION: AtomicU64 = AtomicU64::new(0);
-
 /// Whether the cancel shortcut is actually registered with the backend.
 /// The lock also serializes reconciliation, binding edits, and backend switches.
 #[cfg(target_os = "linux")]
@@ -101,14 +96,13 @@ struct CancelRegistration {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn cancel_session() -> Option<u64> {
-    let generation = CANCEL_SESSION.load(Ordering::SeqCst);
-    (generation != 0).then_some(generation)
+    linux_stop_and_submit::cancel_session()
 }
 
 /// Register the cancel shortcut (called when recording starts)
 pub fn register_cancel_shortcut(app: &AppHandle, #[cfg(target_os = "linux")] generation: u64) {
     #[cfg(target_os = "linux")]
-    CANCEL_SESSION.store(generation, Ordering::SeqCst);
+    linux_stop_and_submit::begin(generation);
     // Track recording lifecycle independently of the current implementation so
     // switching implementations mid-recording cannot leave stale fallback state.
     crate::secure_input::register_cancel_fallback(app);
@@ -122,7 +116,7 @@ pub fn unregister_cancel_shortcut(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     stop_and_submit::StopAndSubmit::disarm(app);
     #[cfg(target_os = "linux")]
-    CANCEL_SESSION.store(0, Ordering::SeqCst);
+    linux_stop_and_submit::end();
     crate::secure_input::unregister_cancel_fallback(app);
     #[cfg(not(target_os = "linux"))]
     CANCEL_REQUESTED.store(false, Ordering::SeqCst);
@@ -168,6 +162,7 @@ fn schedule_cancel_reconcile(app: &AppHandle) {
 
 #[cfg(target_os = "linux")]
 fn reconcile_cancel_shortcut(app: &AppHandle, registered: &mut Option<CancelRegistration>) {
+    let generation = cancel_session();
     let settings = get_settings(app);
     let desired = settings
         .bindings
@@ -179,6 +174,11 @@ fn reconcile_cancel_shortcut(app: &AppHandle, registered: &mut Option<CancelRegi
         });
     if let Err(e) = replace_cancel_registration(app, registered, desired) {
         error!("Failed to reconcile cancel shortcut: {e}");
+        return;
+    }
+    if let Some(generation) = generation {
+        let backend = registered.as_ref().map(|entry| entry.implementation);
+        linux_stop_and_submit::arm(&settings, generation, backend);
     }
 }
 
@@ -231,6 +231,7 @@ fn clear_cancel_registration(
     registered: &mut Option<CancelRegistration>,
 ) -> Result<Option<CancelRegistration>, String> {
     if let Some(old) = registered {
+        linux_stop_and_submit::cancel_registration_removed();
         unregister_with(app, old.implementation, old.binding.clone())?;
     }
     Ok(registered.take())
@@ -548,6 +549,7 @@ pub async fn change_keyboard_implementation_setting(
     tauri::async_runtime::spawn_blocking(move || {
         let mut registered = CANCEL_REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
         let result = switch_keyboard_implementation(&app, &implementation, &mut registered);
+        linux_stop_and_submit::set_backend_switching(false);
         reconcile_cancel_shortcut(&app, &mut registered);
         result
     })
@@ -588,7 +590,10 @@ fn switch_keyboard_implementation(
 
     // Unregister all shortcuts from the current implementation
     #[cfg(target_os = "linux")]
-    clear_cancel_registration(app, registered)?;
+    {
+        linux_stop_and_submit::set_backend_switching(true);
+        clear_cancel_registration(app, registered)?;
+    }
     unregister_all_shortcuts(app, current_impl);
 
     // Update the setting

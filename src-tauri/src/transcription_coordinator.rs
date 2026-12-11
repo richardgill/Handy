@@ -211,7 +211,7 @@ enum Effect {
 /// Commands processed sequentially by the coordinator thread.
 enum Command {
     Input(InputEvent),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     StopAndSubmit(u64),
     #[cfg(target_os = "linux")]
     Cancel {
@@ -523,13 +523,17 @@ impl CoordinatorState {
 
     #[cfg(any(test, target_os = "macos"))]
     fn on_stop_and_submit(&mut self, take: u64) -> Option<Effect> {
-        let Stage::Recording(binding_id) = &self.stage else {
-            return None;
-        };
         if take != self.take {
             return None;
         }
+        self.begin_explicit_stop()
+    }
 
+    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    fn begin_explicit_stop(&mut self) -> Option<Effect> {
+        let Stage::Recording(binding_id) = &self.stage else {
+            return None;
+        };
         Some(self.begin_processing(
             binding_id.clone(),
             "stop_and_submit".into(),
@@ -538,8 +542,16 @@ impl CoordinatorState {
     }
 
     #[cfg(any(test, target_os = "linux"))]
-    fn accepts_shortcut_cancel(&self, generation: u64, active: Option<u64>) -> bool {
+    fn accepts_recording_shortcut(&self, generation: u64, active: Option<u64>) -> bool {
         matches!(self.stage, Stage::Recording(_)) && active == Some(generation)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn on_linux_stop_and_submit(&mut self, generation: u64, active: Option<u64>) -> Option<Effect> {
+        if !self.accepts_recording_shortcut(generation, active) {
+            return None;
+        }
+        self.begin_explicit_stop()
     }
 
     fn on_cancel(&mut self, recording_was_active: bool) {
@@ -683,9 +695,14 @@ impl TranscriptionCoordinator {
                             }
                         }
                         #[cfg(target_os = "linux")]
+                        Command::StopAndSubmit(generation) => state.on_linux_stop_and_submit(
+                            generation,
+                            crate::shortcut::cancel_session(),
+                        ),
+                        #[cfg(target_os = "linux")]
                         Command::Cancel { generation } => {
                             if generation.is_none_or(|generation| {
-                                state.accepts_shortcut_cancel(
+                                state.accepts_recording_shortcut(
                                     generation,
                                     crate::shortcut::cancel_session(),
                                 )
@@ -781,7 +798,7 @@ impl TranscriptionCoordinator {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn send_stop_and_submit(&self, take: u64) {
         if self.tx.send(Command::StopAndSubmit(take)).is_err() {
             warn!("Transcription coordinator channel closed");
@@ -1720,13 +1737,35 @@ mod tests {
         let mut state = CoordinatorState::new();
         let t0 = Instant::now();
         state.on_input(input(mode, true), t0);
-        assert!(state.accepts_shortcut_cancel(1, Some(1)));
+        assert!(state.accepts_recording_shortcut(1, Some(1)));
         state.on_input(input(mode, true), t0 + ms(200));
-        assert!(!state.accepts_shortcut_cancel(1, Some(1)));
+        assert!(!state.accepts_recording_shortcut(1, Some(1)));
         state.on_processing_finished();
         state.on_input(input(mode, true), t0 + ms(400));
-        assert!(!state.accepts_shortcut_cancel(1, Some(2)));
-        assert!(state.accepts_shortcut_cancel(2, Some(2)));
+        assert!(!state.accepts_recording_shortcut(1, Some(2)));
+        assert!(state.accepts_recording_shortcut(2, Some(2)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_explicit_stop_cannot_submit_after_cancel_or_on_the_next_take() {
+        let mut state = CoordinatorState::new();
+        let t0 = Instant::now();
+        let mode = ShortcutActivation::Toggle;
+        state.on_input(input(mode, true), t0);
+        state.on_cancel(true);
+        assert!(state.on_linux_stop_and_submit(42, None).is_none());
+
+        state.on_input(input(mode, true), t0 + ms(200));
+        assert!(state.on_linux_stop_and_submit(42, Some(43)).is_none());
+        assert!(matches!(
+            state.on_linux_stop_and_submit(43, Some(43)),
+            Some(Effect::Stop {
+                submit: PasteSubmit::ExplicitReturn,
+                ..
+            })
+        ));
+        assert!(state.on_linux_stop_and_submit(43, Some(43)).is_none());
     }
 
     /// Switching to toggle while an unlocked hold recording is running must not

@@ -27,6 +27,10 @@
 //! polled from a dedicated recording thread. Events are emitted to the frontend
 //! via Tauri's event system.
 
+#[cfg(target_os = "linux")]
+use crate::TranscriptionCoordinator;
+#[cfg(target_os = "linux")]
+use handy_keys::ShortcutEvent;
 use handy_keys::{Hotkey, HotkeyId, HotkeyManager, HotkeyState, KeyboardListener};
 use log::{debug, error, info};
 use serde::Serialize;
@@ -95,8 +99,14 @@ impl HandyKeysState {
         // Create the manager here rather than inside the thread so a startup
         // failure (e.g. missing Accessibility permission) reaches the caller,
         // which can then fall back to the Tauri implementation.
-        let manager = HotkeyManager::new_with_blocking()
-            .map_err(|e| format!("Failed to create HotkeyManager: {e}"))?;
+        #[cfg(not(target_os = "linux"))]
+        let manager = HotkeyManager::new_with_blocking();
+        #[cfg(target_os = "linux")]
+        let manager = HotkeyManager::new_with_press_filter(
+            handy_keys::Key::Return,
+            super::linux_stop_and_submit::intercept,
+        );
+        let manager = manager.map_err(|e| format!("Failed to create HotkeyManager: {e}"))?;
         let thread_handle = thread::spawn(move || {
             Self::manager_thread(cmd_rx, app_clone, manager);
         });
@@ -121,7 +131,7 @@ impl HandyKeysState {
 
         loop {
             // Check for hotkey events (non-blocking)
-            while let Some(event) = manager.try_recv() {
+            while let Some(event) = Self::next_hotkey(&manager, &app) {
                 if let Some((binding_id, hotkey_string)) = hotkey_to_binding.get(&event.id) {
                     debug!(
                         "handy-keys event: binding={}, hotkey={}, state={:?}",
@@ -177,6 +187,25 @@ impl HandyKeysState {
         }
 
         info!("handy-keys manager thread stopped");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn next_hotkey(manager: &HotkeyManager, _app: &AppHandle) -> Option<handy_keys::HotkeyEvent> {
+        manager.try_recv()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn next_hotkey(manager: &HotkeyManager, app: &AppHandle) -> Option<handy_keys::HotkeyEvent> {
+        loop {
+            match manager.try_recv_ordered()? {
+                ShortcutEvent::Normal(event) => return Some(event),
+                ShortcutEvent::Intercepted(generation) => {
+                    if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
+                        coordinator.send_stop_and_submit(generation);
+                    }
+                }
+            }
+        }
     }
 
     /// Register a hotkey

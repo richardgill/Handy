@@ -877,7 +877,7 @@ pub(crate) fn send_return_key(enigo: &mut Enigo, key_type: AutoSubmitKey) -> Res
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasteSubmit {
     Configured,
-    #[cfg(any(test, target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
     ExplicitReturn,
 }
 
@@ -887,7 +887,11 @@ impl PasteSubmit {
             Self::Configured => (settings.auto_submit
                 && settings.paste_method != PasteMethod::None)
                 .then_some(settings.auto_submit_key),
-            #[cfg(any(test, target_os = "macos"))]
+            #[cfg(target_os = "linux")]
+            Self::ExplicitReturn => (settings.paste_method != PasteMethod::None
+                && !_text.trim().is_empty())
+            .then_some(AutoSubmitKey::Enter),
+            #[cfg(all(not(target_os = "linux"), any(test, target_os = "macos")))]
             Self::ExplicitReturn => (matches!(
                 settings.paste_method,
                 PasteMethod::CtrlV | PasteMethod::CtrlShiftV | PasteMethod::ShiftInsert
@@ -1165,8 +1169,20 @@ e.g. 28:1 28:0 means pressing on the Enter button on a standard US keyboard.
             (ExplicitReturn, true, CtrlV, "hello", Some(Enter)),
             (ExplicitReturn, true, CtrlV, "  ", Option::None),
             (ExplicitReturn, true, None, "hello", Option::None),
-            (ExplicitReturn, true, Direct, "hello", Option::None),
-            (ExplicitReturn, true, ExternalScript, "hello", Option::None),
+            (
+                ExplicitReturn,
+                true,
+                Direct,
+                "hello",
+                cfg!(target_os = "linux").then_some(Enter),
+            ),
+            (
+                ExplicitReturn,
+                true,
+                ExternalScript,
+                "hello",
+                cfg!(target_os = "linux").then_some(Enter),
+            ),
         ] {
             settings.auto_submit = enabled;
             settings.auto_submit_key = CmdEnter;
