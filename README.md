@@ -116,13 +116,19 @@ Flags can be combined for autostart scenarios:
 handy --start-hidden --no-tray
 ```
 
-This runs Handy with no window and no tray icon; control it with your shortcut or `--toggle-transcription`, and launch Handy again to open its window. Without a tray icon, closing the window quits Handy on Windows and Linux (on macOS it stays in the Dock).
+This runs Handy with no window and no tray icon; control it with your shortcut or `--toggle-transcription`, and launch Handy again to open its window. Without a tray icon, closing the window quits Handy on Windows and Linux (on macOS it stays in the Dock by default).
 
 > **macOS tip:** When Handy is installed as an app bundle, invoke the binary directly:
 >
 > ```bash
 > /Applications/Handy.app/Contents/MacOS/Handy --toggle-transcription
 > ```
+
+### Hide the Dock icon (macOS)
+
+Quit Handy, then edit `~/Library/Application Support/com.pais.handy/settings_store.json`. Add or set `"hide_dock_icon": true` inside the existing `"settings"` object, then relaunch Handy. The Dock icon stays hidden even when Settings is open. To also launch without the menu bar icon or Settings window, set `"show_tray_icon": false` and `"start_hidden": true` in the same object.
+
+To reopen Settings, launch Handy from Spotlight or Finder. This brings the running app forward without starting another instance. To restore the default Dock behavior, quit Handy (use Activity Monitor if the menu bar icon is hidden), set `"hide_dock_icon": false` (or remove the key), and relaunch.
 
 ### Transcription hook
 

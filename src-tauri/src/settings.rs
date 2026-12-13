@@ -518,6 +518,9 @@ pub struct AppSettings {
     pub keyboard_implementation: KeyboardImplementation,
     #[serde(default = "default_show_tray_icon")]
     pub show_tray_icon: bool,
+    #[serde(default)]
+    #[specta(skip)]
+    pub hide_dock_icon: bool,
     #[serde(default = "default_paste_delay_ms")]
     pub paste_delay_ms: u64,
     #[serde(default = "default_paste_delay_after_ms")]
@@ -1059,6 +1062,7 @@ pub fn get_default_settings() -> AppSettings {
         airpods_mode: false,
         keyboard_implementation: KeyboardImplementation::default(),
         show_tray_icon: default_show_tray_icon(),
+        hide_dock_icon: false,
         paste_delay_ms: default_paste_delay_ms(),
         paste_delay_after_ms: default_paste_delay_after_ms(),
         reliable_paste: false,
@@ -1557,6 +1561,22 @@ mod tests {
         assert!(settings.filler_word_removal_enabled);
         // Bindings default to empty; the load path merges the real defaults in.
         assert!(settings.bindings.is_empty());
+    }
+
+    #[test]
+    fn hide_dock_icon_defaults_to_false_and_round_trips() {
+        assert_eq!(default_settings_json()["hide_dock_icon"], false);
+
+        let settings: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!settings.hide_dock_icon);
+
+        let settings: AppSettings =
+            serde_json::from_value(serde_json::json!({ "hide_dock_icon": true })).unwrap();
+        assert!(settings.hide_dock_icon);
+        assert_eq!(
+            serde_json::to_value(settings).unwrap()["hide_dock_icon"],
+            true
+        );
     }
 
     /// Frozen snapshot of a real v0.9.0-era settings store, as written to

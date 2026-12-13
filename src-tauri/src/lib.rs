@@ -122,8 +122,14 @@ fn show_main_window(app: &AppHandle) {
         }
         #[cfg(target_os = "macos")]
         {
-            if let Err(e) = app.set_activation_policy(tauri::ActivationPolicy::Regular) {
-                log::error!("Failed to set activation policy to Regular: {}", e);
+            // Launch Services can promote the app to Regular on reopen.
+            let policy = if get_settings(app).hide_dock_icon {
+                tauri::ActivationPolicy::Accessory
+            } else {
+                tauri::ActivationPolicy::Regular
+            };
+            if let Err(e) = app.set_activation_policy(policy) {
+                log::error!("Failed to set activation policy: {}", e);
             }
         }
         return;
@@ -147,21 +153,21 @@ fn show_main_window(app: &AppHandle) {
 /// unreliable, and what left a Dock icon behind for start-hidden and
 /// login-item launches on macOS 26+ (#1787). Launching as Accessory avoids the
 /// transition entirely; showing the window later promotes to Regular, which is
-/// the supported direction.
+/// the supported direction unless the user opts out of the Dock icon.
 ///
-/// Only a hidden start into the menu bar drops the Dock icon; with the tray off
-/// Handy lives in the Dock. Headless one-shot runs are left alone.
+/// By default, only a hidden start into the menu bar drops the Dock icon; with
+/// the tray off Handy lives in the Dock. Headless one-shot runs are left alone.
 #[cfg(target_os = "macos")]
 fn apply_startup_activation_policy(app: &mut tauri::App, headless_mode: bool) {
     if headless_mode {
         return;
     }
 
-    let cli_args = app.state::<CliArgs>().inner().clone();
-    let settings = settings::get_settings(app.handle());
+    let cli_args = app.state::<CliArgs>();
+    let settings = get_settings(app.handle());
 
-    if tray::starts_hidden(&settings, &cli_args) && tray::tray_enabled(&settings, &cli_args) {
-        log::info!("Starting hidden in the menu bar: launching as Accessory (no Dock icon)");
+    if tray::starts_without_dock_icon(&settings, &cli_args) {
+        log::info!("Launching as Accessory (no Dock icon)");
         app.set_activation_policy(tauri::ActivationPolicy::Accessory);
     }
 }
@@ -1157,11 +1163,9 @@ pub fn run(cli_args: CliArgs) {
         })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
-                let tray_enabled = tray::tray_enabled_for(window.app_handle());
-
                 // Windows/Linux without a tray: nowhere to live, so closing quits.
                 #[cfg(not(target_os = "macos"))]
-                if !tray_enabled && window.label() == "main" {
+                if !tray::tray_enabled_for(window.app_handle()) && window.label() == "main" {
                     window.app_handle().exit(0);
                     return;
                 }
@@ -1169,14 +1173,17 @@ pub fn run(cli_args: CliArgs) {
                 api.prevent_close();
                 let _res = window.hide();
 
-                // macOS: menu bar only (tray on) or stay in the Dock (tray off).
+                // macOS by default: menu bar only (tray on) or stay in the Dock (tray off).
                 #[cfg(target_os = "macos")]
-                if tray_enabled {
-                    let res = window
-                        .app_handle()
-                        .set_activation_policy(tauri::ActivationPolicy::Accessory);
-                    if let Err(e) = res {
-                        log::error!("Failed to set activation policy: {}", e);
+                {
+                    let app = window.app_handle();
+                    let settings = get_settings(app);
+                    if !settings.hide_dock_icon
+                        && tray::tray_enabled(&settings, &app.state::<CliArgs>())
+                    {
+                        if let Err(e) = app.set_activation_policy(tauri::ActivationPolicy::Accessory) {
+                            log::error!("Failed to set activation policy: {}", e);
+                        }
                     }
                 }
             }

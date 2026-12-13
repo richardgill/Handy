@@ -819,6 +819,14 @@ pub fn starts_hidden(settings: &settings::AppSettings, cli: &crate::cli::CliArgs
     settings.start_hidden && (cfg!(target_os = "macos") || tray_enabled(settings, cli))
 }
 
+#[cfg(target_os = "macos")]
+pub fn starts_without_dock_icon(
+    settings: &settings::AppSettings,
+    cli: &crate::cli::CliArgs,
+) -> bool {
+    settings.hide_dock_icon || (starts_hidden(settings, cli) && tray_enabled(settings, cli))
+}
+
 pub fn set_tray_visibility(app: &AppHandle, visible: bool) {
     let tray = app.state::<TrayIcon>();
     if let Err(e) = tray.set_visible(visible) {
@@ -927,6 +935,42 @@ mod startup_tests {
         let expected = cfg!(target_os = "macos");
         assert_eq!(case(false, true, false, false), expected);
         assert_eq!(case(true, true, true, false), expected);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dock_icon_at_startup_respects_opt_in_and_default_tray_behavior() {
+        let cases = [
+            // (hide_dock_icon, show_tray_icon, start_hidden, CLI, no Dock icon)
+            (false, true, false, CliArgs::default(), false),
+            (false, true, true, CliArgs::default(), true),
+            (false, false, true, CliArgs::default(), false),
+            (true, false, false, CliArgs::default(), true),
+            (
+                false,
+                true,
+                false,
+                CliArgs {
+                    no_tray: true,
+                    start_hidden: true,
+                    ..Default::default()
+                },
+                false,
+            ),
+        ];
+        for (hide_dock_icon, show_tray_icon, start_hidden, cli, expected) in cases {
+            let settings = crate::settings::AppSettings {
+                hide_dock_icon,
+                show_tray_icon,
+                start_hidden,
+                ..Default::default()
+            };
+            assert_eq!(
+                super::starts_without_dock_icon(&settings, &cli),
+                expected,
+                "hide_dock_icon={hide_dock_icon}, tray={show_tray_icon}, start_hidden={start_hidden}, cli={cli:?}"
+            );
+        }
     }
 }
 
